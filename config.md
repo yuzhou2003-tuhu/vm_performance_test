@@ -1,0 +1,4 @@
+AccessKey ID
+YOUR_ACCESS_KEY_ID
+AccessKey Secret
+YOUR_ACCESS_KEY_SECRET

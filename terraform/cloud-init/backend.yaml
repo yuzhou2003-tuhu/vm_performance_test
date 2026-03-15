@@ -1,0 +1,307 @@
+#cloud-config
+package_update: true
+package_upgrade: false
+
+packages:
+  - python3.11
+  - python3.11-pip
+  - git
+
+write_files:
+  - path: /opt/stress-server/requirements.txt
+    content: |
+      fastapi==0.115.0
+      uvicorn[standard]==0.30.0
+      numpy==2.0.0
+      pydantic==2.9.0
+    permissions: '0644'
+
+  - path: /etc/systemd/system/stress-server.service
+    content: |
+      [Unit]
+      Description=Stress Test Server
+      After=network.target
+
+      [Service]
+      Type=simple
+      User=root
+      WorkingDirectory=/opt/stress-server
+      Environment="IO_TEST_FILE=/data/testfile"
+      ExecStart=/opt/stress-server/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
+      Restart=always
+      RestartSec=5
+
+runcmd:
+  # 安装云监控 Agent
+  - |
+    REGION=$(curl -s --connect-timeout 2 http://100.100.100.200/latest/meta-data/region-id || echo "cn-hangzhou")
+    curl -sSL "https://cms-agent-$REGION.oss-$REGION-internal.aliyuncs.com/cms_go_agent/cms_go_agent_install-China_aliyun.sh" | bash
+
+  # 格式化并挂载数据盘
+  - |
+    DATA_DISK=$(lsblk -dpno NAME | grep -v -E "vda|nvme0n1" | head -1)
+    if [ -n "$DATA_DISK" ]; then
+      mkfs.ext4 -F $DATA_DISK
+      mkdir -p /data
+      mount $DATA_DISK /data
+      echo "$DATA_DISK /data ext4 defaults 0 2" >> /etc/fstab
+    fi
+
+  # 创建 IO 测试文件 (1GB)
+  - mkdir -p /data
+  - "[ -f /data/testfile ] || dd if=/dev/zero of=/data/testfile bs=1M count=1024 conv=fdatasync"
+
+  # 设置 Python 虚拟环境
+  - mkdir -p /opt/stress-server/app/routers
+  - cd /opt/stress-server
+  - python3.11 -m venv venv
+  - ./venv/bin/pip install --upgrade pip
+  - ./venv/bin/pip install -r requirements.txt
+
+  # 克隆应用代码 (替换为实际仓库地址)
+  - |
+    cat > /opt/stress-server/app/__init__.py << 'EOF'
+    EOF
+  - |
+    cat > /opt/stress-server/app/main.py << 'MAINEOF'
+    import logging
+    from fastapi import FastAPI
+    from fastapi.middleware.cors import CORSMiddleware
+    from app.routers import health, io_stress, network_stress, compute_stress
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format='{"timestamp":"%(asctime)s","level":"%(levelname)s","message":"%(message)s"}',
+        datefmt='%Y-%m-%dT%H:%M:%SZ'
+    )
+
+    app = FastAPI(title="Stress Test Server", version="1.0.0")
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(health.router, prefix="/api", tags=["health"])
+    app.include_router(io_stress.router, prefix="/api/stress", tags=["io"])
+    app.include_router(network_stress.router, prefix="/api/stress", tags=["network"])
+    app.include_router(compute_stress.router, prefix="/api/stress", tags=["compute"])
+
+    @app.on_event("startup")
+    async def startup_event():
+        logging.info("Stress test server started")
+    MAINEOF
+
+  - mkdir -p /opt/stress-server/app/routers
+
+  - |
+    cat > /opt/stress-server/app/routers/__init__.py << 'EOF'
+    EOF
+
+  - |
+    cat > /opt/stress-server/app/routers/health.py << 'EOF'
+    from fastapi import APIRouter
+    router = APIRouter()
+
+    @router.get("/health")
+    async def health_check():
+        return {"status": "ok"}
+    EOF
+
+  - |
+    cat > /opt/stress-server/app/routers/io_stress.py << 'IOEOF'
+    import os
+    import time
+    import random
+    import logging
+    from enum import Enum
+    from fastapi import APIRouter, HTTPException
+    from pydantic import BaseModel, Field
+
+    router = APIRouter()
+    logger = logging.getLogger(__name__)
+    TEST_FILE_PATH = os.environ.get("IO_TEST_FILE", "/data/testfile")
+    FILE_SIZE = 1024 * 1024 * 1024
+
+    class IOMode(str, Enum):
+        randread = "randread"
+        randwrite = "randwrite"
+        seqread = "seqread"
+        seqwrite = "seqwrite"
+
+    class IOStressRequest(BaseModel):
+        block_size: int = Field(default=4096, ge=512, le=1048576)
+        count: int = Field(default=1000, ge=1, le=100000)
+        mode: IOMode = Field(default=IOMode.randread)
+
+    class IOStressResponse(BaseModel):
+        mode: str
+        block_size: int
+        count: int
+        iops: float
+        throughput_mb: float
+        latency_us: float
+        elapsed_ms: float
+
+    @router.post("/io", response_model=IOStressResponse)
+    async def io_stress(request: IOStressRequest):
+        if not os.path.exists(TEST_FILE_PATH):
+            raise HTTPException(status_code=500, detail=f"Test file not found: {TEST_FILE_PATH}")
+        
+        block_size = request.block_size
+        count = request.count
+        mode = request.mode
+        
+        flags = os.O_RDWR
+        if hasattr(os, 'O_DIRECT'):
+            flags |= os.O_DIRECT
+        
+        fd = os.open(TEST_FILE_PATH, flags)
+        try:
+            page_size = os.sysconf("SC_PAGESIZE")
+            buf = bytearray(block_size + page_size)
+            offset = (page_size - (id(buf) % page_size)) % page_size
+            aligned_buf = memoryview(buf)[offset:offset + block_size]
+            max_offset = FILE_SIZE - block_size
+            
+            latencies = []
+            start_time = time.perf_counter()
+            
+            for i in range(count):
+                if mode in (IOMode.randread, IOMode.randwrite):
+                    pos = random.randint(0, max_offset // block_size) * block_size
+                else:
+                    pos = (i * block_size) % max_offset
+                
+                op_start = time.perf_counter()
+                os.lseek(fd, pos, os.SEEK_SET)
+                
+                if mode in (IOMode.randread, IOMode.seqread):
+                    os.read(fd, block_size)
+                else:
+                    os.write(fd, aligned_buf)
+                
+                latencies.append((time.perf_counter() - op_start) * 1_000_000)
+            
+            elapsed_s = time.perf_counter() - start_time
+            
+            return IOStressResponse(
+                mode=mode.value,
+                block_size=block_size,
+                count=count,
+                iops=round(count / elapsed_s, 2),
+                throughput_mb=round((count * block_size) / (1024 * 1024) / elapsed_s, 2),
+                latency_us=round(sum(latencies) / len(latencies), 2),
+                elapsed_ms=round(elapsed_s * 1000, 2)
+            )
+        finally:
+            os.close(fd)
+    IOEOF
+
+  - |
+    cat > /opt/stress-server/app/routers/network_stress.py << 'NETEOF'
+    import logging
+    from fastapi import APIRouter, Query
+    from fastapi.responses import Response
+
+    router = APIRouter()
+    logger = logging.getLogger(__name__)
+    PAYLOAD_CACHE = {}
+
+    def get_payload(size: int) -> bytes:
+        if size in PAYLOAD_CACHE:
+            return PAYLOAD_CACHE[size]
+        pattern = b"X" * min(size, 8192)
+        payload = (pattern * (size // len(pattern) + 1))[:size]
+        if size <= 100 * 1024 * 1024:
+            PAYLOAD_CACHE[size] = payload
+        return payload
+
+    for s in [1024, 10240, 102400, 1048576, 10485760]:
+        get_payload(s)
+
+    @router.get("/network")
+    async def network_stress(size: int = Query(default=1048576, ge=1, le=104857600)):
+        return Response(content=get_payload(size), media_type="application/octet-stream")
+    NETEOF
+
+  - |
+    cat > /opt/stress-server/app/routers/compute_stress.py << 'CPUEOF'
+    import time
+    import gzip
+    import hashlib
+    import os
+    from enum import Enum
+    from fastapi import APIRouter
+    from pydantic import BaseModel, Field
+
+    router = APIRouter()
+
+    class ComputeTask(str, Enum):
+        hash = "hash"
+        compress = "compress"
+        prime = "prime"
+        matrix = "matrix"
+
+    class ComputeStressRequest(BaseModel):
+        task: ComputeTask = Field(default=ComputeTask.hash)
+        iterations: int = Field(default=10000, ge=1, le=1000000)
+
+    class ComputeStressResponse(BaseModel):
+        task: str
+        iterations: int
+        elapsed_ms: float
+        ops_per_second: float
+
+    def hash_task(iterations):
+        data = b"stress_test_payload_" * 64
+        for _ in range(iterations):
+            hashlib.sha256(data).digest()
+
+    def compress_task(iterations):
+        data = os.urandom(10240)
+        for _ in range(iterations):
+            gzip.compress(data, compresslevel=6)
+
+    def prime_task(iterations):
+        def is_prime(n):
+            if n < 2: return False
+            for i in range(2, int(n**0.5)+1):
+                if n % i == 0: return False
+            return True
+        count, n = 0, 2
+        while count < iterations:
+            if is_prime(n): count += 1
+            n += 1
+
+    def matrix_task(iterations):
+        try:
+            import numpy as np
+            for _ in range(iterations):
+                np.dot(np.random.rand(200,200), np.random.rand(200,200))
+        except ImportError:
+            pass
+
+    HANDLERS = {"hash": hash_task, "compress": compress_task, "prime": prime_task, "matrix": matrix_task}
+
+    @router.post("/compute", response_model=ComputeStressResponse)
+    async def compute_stress(request: ComputeStressRequest):
+        start = time.perf_counter()
+        HANDLERS[request.task.value](request.iterations)
+        elapsed = time.perf_counter() - start
+        return ComputeStressResponse(
+            task=request.task.value,
+            iterations=request.iterations,
+            elapsed_ms=round(elapsed*1000, 2),
+            ops_per_second=round(request.iterations/elapsed, 2) if elapsed > 0 else 0
+        )
+    CPUEOF
+
+  # 启动服务
+  - systemctl daemon-reload
+  - systemctl enable stress-server
+  - systemctl start stress-server
+
+  - echo "Backend setup completed"

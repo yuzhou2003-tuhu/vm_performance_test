@@ -1,0 +1,21 @@
+# 阿里云区域和可用区
+region = "cn-hangzhou"
+zone   = "cn-hangzhou-h"
+
+# ECS 实例配置
+instance_type    = "ecs.g9i.large"
+system_disk_size = 40
+data_disk_size   = 100
+
+# 网络配置
+vpc_cidr     = "172.16.0.0/16"
+vswitch_cidr = "172.16.0.0/24"
+
+# SSH 密钥对名称 (在阿里云控制台创建)
+key_pair_name = "your-key-pair-name"
+
+# 或者使用密码 (与 key_pair 二选一)
+# password = "YourSecurePassword123!"
+
+# 项目名称
+project_name = "stress-test"
